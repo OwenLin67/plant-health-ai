@@ -3,3 +3,9 @@ google-genai
 pillow
 pandas
 requests
+streamlit
+google-genai
+pillow
+pandas
+scikit-learn
+joblib

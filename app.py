@@ -1,22 +1,36 @@
 import io
 import json
 import os
+import random
 import re
 import tempfile
+import time
 import uuid
 from datetime import date
 
+import joblib
 import pandas as pd
 import streamlit as st
 from google import genai
 from google.genai import types
 from PIL import Image, ImageOps
+from sklearn.compose import ColumnTransformer
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_squared_error, r2_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
 
 # ==========================================
 # 1. 基本設定、資料隔離與本機檔案讀寫
 # ==========================================
 DATA_DIR = "data"
 IMAGE_DIR = os.path.join(DATA_DIR, "images")
+FEEDBACK_FILE = os.path.join(DATA_DIR, "feedback.json")
+RISK_DATASET_FILE = os.path.join(DATA_DIR, "env_risk_dataset.csv")
+RISK_MODEL_FILE = os.path.join(DATA_DIR, "env_risk_model.joblib")
+LEAF_CLS_MODEL_FILE = os.path.join(DATA_DIR, "leaf_mobilenetv2.pth")
+LEAF_YOLO_MODEL_FILE = os.path.join(DATA_DIR, "leaf_yolo_best.pt")
 os.makedirs(IMAGE_DIR, exist_ok=True)
 
 # 病況自評對應數值（供折線圖繪製使用）
@@ -28,7 +42,47 @@ STATUS_SCORE_MAP = {
     "健康": 4,
 }
 
-# 精簡後的 Gemini 模型選單（底層會自動支援備援切換）
+# 環境問卷選項（供 UI 與 scikit-learn 模型共用）
+ENV_OPTIONS = [
+    "室外陽台／庭院",
+    "室內窗邊（有散射光）",
+    "室內無自然光（靠植物燈）",
+    "溫室／網室",
+    "其他",
+]
+SUNLIGHT_OPTIONS = [
+    "全日照（6小時以上直射）",
+    "半日照（2～5小時）",
+    "散射光／陰涼處",
+    "光線偏弱",
+]
+WATERING_OPTIONS = [
+    "每天澆水",
+    "每 2～3 天一次",
+    "每週一次",
+    "土乾才澆",
+    "不固定／常忘記",
+]
+RECENT_EVENT_OPTIONS = [
+    "最近常下雨／濕度高",
+    "最近有施肥",
+    "剛換盆或換土",
+    "剛移動擺放位置",
+    "環境通風較差",
+    "曾看到小蟲或白色粉狀物",
+]
+
+RISK_CAT_FEATURES = ["environment", "sunlight", "watering"]
+RISK_BIN_FEATURES = [
+    "rain_humid",
+    "fertilized",
+    "repotted",
+    "moved",
+    "poor_ventilation",
+    "saw_pests",
+]
+
+# 精簡後的 Gemini 模型選單（底層會自動支援備援切換與 503 等待重試）
 GEMINI_MODEL_OPTIONS = {
     "快速模式（gemini-flash-lite-latest）": "gemini-flash-lite-latest",
     "標準模式（gemini-3.8-flash）": "gemini-3.8-flash",
@@ -75,6 +129,21 @@ def sanitize_filename(name: str) -> str:
     return cleaned or "plant"
 
 
+def atomic_write_json(filepath: str, data) -> None:
+    """使用原子寫入存回 JSON，避免多人同時寫入或中斷導致檔案損毀"""
+    target_dir = os.path.dirname(filepath) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, filepath)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
 def get_diary_file(user_space: str) -> tuple[str, bool]:
     """
     依使用者空間代號回傳 (日記檔路徑, 是否因純非法符號而退回預設空間)。
@@ -104,17 +173,43 @@ def load_diary(diary_file: str) -> tuple[dict, str | None]:
 
 
 def save_diary(diary_file: str, data: dict) -> None:
-    """使用原子寫入存回 JSON，避免多人同時寫入或中斷導致檔案損毀"""
-    target_dir = os.path.dirname(diary_file) or "."
-    fd, tmp_path = tempfile.mkstemp(dir=target_dir, suffix=".tmp")
+    """使用原子寫入存回植物日記 JSON"""
+    atomic_write_json(diary_file, data)
+
+
+# --- AI 回饋與糾錯經驗庫（Human-in-the-Loop） ---
+def load_feedback() -> list[dict]:
+    """讀取歷史使用者回饋與糾錯紀錄（含檔案損毀防呆）"""
+    if not os.path.exists(FEEDBACK_FILE):
+        return []
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, diary_file)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
+        with open(FEEDBACK_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (json.JSONDecodeError, OSError):
+        return []
+
+
+def save_feedback(records: list[dict]) -> None:
+    """使用原子寫入儲存回饋紀錄到 data/feedback.json"""
+    atomic_write_json(FEEDBACK_FILE, records)
+
+
+def build_feedback_context(max_items: int = 8) -> str:
+    """將最近幾筆使用者糾錯與經驗整理成文字，供 AI 分析前參考"""
+    records = load_feedback()
+    if not records:
+        return "目前尚無歷史糾錯紀錄。"
+
+    lines = []
+    for i, rec in enumerate(records[-max_items:], 1):
+        lines.append(
+            f"{i}. 日期：{rec.get('date', '未知')}｜"
+            f"原先 AI 判讀：{rec.get('ai_guess', '未知')}｜"
+            f"使用者評分：{rec.get('rating', '未評分')}｜"
+            f"正確資訊／經驗補充：{rec.get('correction', '無')}"
+        )
+    return "\n".join(lines)
 
 
 def save_image_bytes(image_bytes: bytes) -> str:
@@ -157,7 +252,7 @@ def remove_entry_images(entry: dict) -> None:
         remove_image_safely(p)
 
 
-def prepare_image_for_ai(image_source, max_size: int = 768) -> Image.Image:
+def prepare_image_for_ai(image_source, max_size: int = 1024) -> Image.Image:
     """修正 EXIF 方向並縮放圖片（1024px 兼顧速度與細小蟲害辨識）"""
     with Image.open(image_source) as img:
         transposed = ImageOps.exif_transpose(img)
@@ -187,15 +282,249 @@ def parse_json_safely(raw_text: str | None) -> dict:
 
 
 # ==========================================
-# 2. Gemini API 呼叫層（含自動備援切換）
+# 2. 本機 scikit-learn 風險預測模型（免 API、.joblib）
+# ==========================================
+def build_default_risk_model() -> dict:
+    """若尚未執行 train_risk_model.py，自動建立 300 筆資料並訓練存成 .joblib"""
+    rng = random.Random(42)
+    env_weights = {
+        "室外陽台／庭院": 14,
+        "室內窗邊（有散射光）": 8,
+        "室內無自然光（靠植物燈）": 20,
+        "溫室／網室": 16,
+        "其他": 12,
+    }
+    sun_weights = {
+        "全日照（6小時以上直射）": 6,
+        "半日照（2～5小時）": 8,
+        "散射光／陰涼處": 14,
+        "光線偏弱": 22,
+    }
+    water_weights = {
+        "每天澆水": 20,
+        "每 2～3 天一次": 10,
+        "每週一次": 6,
+        "土乾才澆": 4,
+        "不固定／常忘記": 15,
+    }
+
+    rows = []
+    for _ in range(300):
+        env = rng.choice(ENV_OPTIONS)
+        sun = rng.choice(SUNLIGHT_OPTIONS)
+        water = rng.choice(WATERING_OPTIONS)
+        rain_humid = 1 if rng.random() < 0.35 else 0
+        fertilized = 1 if rng.random() < 0.25 else 0
+        repotted = 1 if rng.random() < 0.20 else 0
+        moved = 1 if rng.random() < 0.25 else 0
+        poor_ventilation = 1 if rng.random() < 0.35 else 0
+        saw_pests = 1 if rng.random() < 0.25 else 0
+
+        score = (
+            env_weights[env]
+            + sun_weights[sun]
+            + water_weights[water]
+            + rain_humid * 14
+            + fertilized * 4
+            + repotted * 7
+            + moved * 5
+            + poor_ventilation * 18
+            + saw_pests * 24
+            + rng.gauss(0, 3.5)
+        )
+        rows.append(
+            {
+                "environment": env,
+                "sunlight": sun,
+                "watering": water,
+                "rain_humid": rain_humid,
+                "fertilized": fertilized,
+                "repotted": repotted,
+                "moved": moved,
+                "poor_ventilation": poor_ventilation,
+                "saw_pests": saw_pests,
+                "risk_score": round(max(5.0, min(98.0, score)), 1),
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    df.to_csv(RISK_DATASET_FILE, index=False, encoding="utf-8-sig")
+
+    X = df[RISK_CAT_FEATURES + RISK_BIN_FEATURES]
+    y = df["risk_score"]
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.3, random_state=42
+    )
+
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("cat", OneHotEncoder(handle_unknown="ignore"), RISK_CAT_FEATURES),
+            ("bin", "passthrough", RISK_BIN_FEATURES),
+        ]
+    )
+    pipeline = Pipeline(
+        steps=[
+            ("preprocess", preprocessor),
+            ("regressor", LinearRegression()),
+        ]
+    )
+    pipeline.fit(X_train, y_train)
+
+    y_pred = pipeline.predict(X_test)
+    artifact = {
+        "model": pipeline,
+        "mse": round(float(mean_squared_error(y_test, y_pred)), 2),
+        "r2": round(float(r2_score(y_test, y_pred)), 4),
+        "sample_count": len(df),
+        "train_size": len(X_train),
+        "test_size": len(X_test),
+    }
+    joblib.dump(artifact, RISK_MODEL_FILE)
+    return artifact
+
+
+@st.cache_resource
+def load_risk_model() -> dict:
+    """載入 .joblib 模型檔；若檔案不存在或版本不相容則自動重新訓練建立"""
+    if os.path.exists(RISK_MODEL_FILE):
+        try:
+            artifact = joblib.load(RISK_MODEL_FILE)
+            if isinstance(artifact, dict) and "model" in artifact:
+                return artifact
+        except Exception:
+            pass
+    return build_default_risk_model()
+
+
+def predict_env_disease_risk(
+    artifact: dict,
+    env_choice: str,
+    sunlight_choice: str,
+    watering_choice: str,
+    recent_events: list[str],
+) -> tuple[float, str, str]:
+    """透過已載入的 scikit-learn 模型即時預測環境染病風險（0～100 分）"""
+    input_df = pd.DataFrame(
+        [
+            {
+                "environment": env_choice,
+                "sunlight": sunlight_choice,
+                "watering": watering_choice,
+                "rain_humid": 1 if "最近常下雨／濕度高" in recent_events else 0,
+                "fertilized": 1 if "最近有施肥" in recent_events else 0,
+                "repotted": 1 if "剛換盆或換土" in recent_events else 0,
+                "moved": 1 if "剛移動擺放位置" in recent_events else 0,
+                "poor_ventilation": 1 if "環境通風較差" in recent_events else 0,
+                "saw_pests": 1 if "曾看到小蟲或白色粉狀物" in recent_events else 0,
+            }
+        ]
+    )
+    raw_score = float(artifact["model"].predict(input_df)[0])
+    score = round(max(0.0, min(100.0, raw_score)), 1)
+
+    if score >= 65:
+        return score, "高風險", "環境偏悶濕或已有病蟲徵兆，建議優先加強通風、減少積水並拍照深度掃描。"
+    if score >= 40:
+        return score, "中風險", "部分環境條件容易誘發葉斑或根部不適，建議留意盆土乾濕並定期觀察葉背。"
+    return score, "低風險", "目前種植與澆水條件整體穩定，持續維持通風與適度日照即可。"
+
+
+# ==========================================
+# 2.5 本機深度學習影像模型（路線 B：MobileNetV2 ＋ 路線 C：YOLOv8）
+# ==========================================
+@st.cache_resource
+def load_leaf_classifier():
+    """載入路線 B：MobileNetV2 病葉分類模型（若無檔案或未裝 torch 則安全略過）"""
+    if not os.path.exists(LEAF_CLS_MODEL_FILE):
+        return None
+    try:
+        import torch
+        import torch.nn as nn
+        from torchvision import models, transforms
+
+        ckpt = torch.load(LEAF_CLS_MODEL_FILE, map_location="cpu", weights_only=False)
+        class_names = ckpt["class_names"]
+        model = models.mobilenet_v2(weights=None)
+        model.classifier[1] = nn.Linear(model.classifier[1].in_features, len(class_names))
+        model.load_state_dict(ckpt["state_dict"])
+        model.eval()
+
+        tf = transforms.Compose([
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        ])
+        return {
+            "model": model,
+            "class_names": class_names,
+            "val_acc": ckpt.get("val_acc", "-"),
+            "transform": tf,
+        }
+    except Exception:
+        return None
+
+
+def predict_leaf_classifier(cls_bundle: dict, image_bytes: bytes, top_k: int = 3) -> list[tuple[str, float]]:
+    """執行 MobileNetV2 推論，回傳前 3 高機率病害類別"""
+    import torch
+
+    pil_img = prepare_image_for_ai(io.BytesIO(image_bytes), max_size=512)
+    tensor = cls_bundle["transform"](pil_img).unsqueeze(0)
+    with torch.no_grad():
+        probs = torch.softmax(cls_bundle["model"](tensor), dim=1)[0]
+    top_probs, top_idxs = torch.topk(probs, k=min(top_k, len(cls_bundle["class_names"])))
+    return [
+        (cls_bundle["class_names"][int(i)].replace("___", "｜").replace("_", " "), round(float(p) * 100, 1))
+        for p, i in zip(top_probs, top_idxs)
+    ]
+
+
+@st.cache_resource
+def load_leaf_yolo():
+    """載入路線 C：YOLOv8 病葉框選偵測模型"""
+    if not os.path.exists(LEAF_YOLO_MODEL_FILE):
+        return None
+    try:
+        from ultralytics import YOLO
+
+        return YOLO(LEAF_YOLO_MODEL_FILE)
+    except Exception:
+        return None
+
+
+def predict_leaf_yolo(yolo_model, image_bytes: bytes, conf_thres: float = 0.25):
+    """執行 YOLOv8 偵測，回傳 (畫好偵測框的 RGB 影像, 偵測清單)"""
+    pil_img = prepare_image_for_ai(io.BytesIO(image_bytes), max_size=800)
+    results = yolo_model.predict(pil_img, conf=conf_thres, verbose=False)
+    res0 = results[0]
+    plotted_rgb = res0.plot()[:, :, ::-1]  # BGR 轉 RGB 直接給 st.image 顯示
+
+    detections = []
+    if res0.boxes is not None and len(res0.boxes) > 0:
+        for box in res0.boxes:
+            cls_id = int(box.cls[0])
+            conf = round(float(box.conf[0]) * 100, 1)
+            label = str(res0.names.get(cls_id, cls_id)).replace("___", "｜").replace("_", " ")
+            detections.append((label, conf))
+    return plotted_rgb, detections
+
+
+# ==========================================
+# 3. Gemini API 呼叫層（含 503 自動等待重試＋備援切換）
 # ==========================================
 def call_gemini_with_fallback(
     api_key: str,
     model_name: str,
     contents: list,
     expect_json: bool = False,
+    max_rounds: int = 2,
 ):
-    """呼叫 Google Gemini：遇到 503／404／429 或格式異常時自動切換備援模型"""
+    """
+    呼叫 Google Gemini：
+    - 遇到 503／UNAVAILABLE：短暫等待（time.sleep）後切換備援模型，並支援多輪重試
+    - 遇到 429／RESOURCE_EXHAUSTED：自動切換至其他備援模型
+    - 遇到 404／NOT_FOUND：略過該不可用模型，下一輪不再重試
+    """
     client = genai.Client(api_key=api_key.strip())
     candidate_models = list(dict.fromkeys([model_name, *FALLBACK_MODELS]))
     config = (
@@ -205,45 +534,57 @@ def call_gemini_with_fallback(
     )
 
     last_error = None
-    for current_model in candidate_models:
-        try:
-            response = client.models.generate_content(
-                model=current_model,
-                contents=contents,
-                config=config,
-            )
-            if not response.text:
-                raise json.JSONDecodeError("Gemini 回傳空內容", "", 0)
-            if expect_json:
-                return parse_json_safely(response.text), current_model
-            return response.text, current_model
-        except json.JSONDecodeError as e:
-            last_error = e
-            continue
-        except Exception as e:
-            last_error = e
-            err_msg = str(e)
-            if any(
-                code in err_msg
-                for code in [
-                    "503",
-                    "UNAVAILABLE",
-                    "404",
-                    "NOT_FOUND",
-                    "429",
-                    "RESOURCE_EXHAUSTED",
-                ]
-            ):
+    active_models = list(candidate_models)
+
+    for round_idx in range(max_rounds):
+        next_round_models = []
+        had_503 = False
+
+        for current_model in active_models:
+            try:
+                response = client.models.generate_content(
+                    model=current_model,
+                    contents=contents,
+                    config=config,
+                )
+                if not response.text:
+                    raise json.JSONDecodeError("Gemini 回傳空內容", "", 0)
+                if expect_json:
+                    return parse_json_safely(response.text), current_model
+                return response.text, current_model
+            except json.JSONDecodeError as e:
+                last_error = e
+                next_round_models.append(current_model)
                 continue
-            raise e
+            except Exception as e:
+                last_error = e
+                err_msg = str(e)
+                if "404" in err_msg or "NOT_FOUND" in err_msg:
+                    continue
+                if "503" in err_msg or "UNAVAILABLE" in err_msg:
+                    had_503 = True
+                    next_round_models.append(current_model)
+                    time.sleep(2)
+                    continue
+                if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+                    next_round_models.append(current_model)
+                    time.sleep(1)
+                    continue
+                raise e
+
+        active_models = next_round_models
+        if not active_models:
+            break
+        if round_idx < max_rounds - 1:
+            time.sleep(3 if had_503 else 1.5)
 
     raise RuntimeError(
-        f"Gemini 目前所有備援模型皆忙碌或額度已滿，請稍後再試。（最後錯誤：{last_error}）"
+        f"Google AI 伺服器目前連線人數過多或免費額度已滿，已自動重試 {max_rounds} 輪仍無法連線，請稍等 15 秒後再試。（最後錯誤：{last_error}）"
     )
 
 
 # ==========================================
-# 3. 業務邏輯核心函式（多角度全面分析 / 跨日比對）
+# 4. 業務邏輯核心函式（多角度全面分析 / 跨日比對）
 # ==========================================
 def analyze_plant_comprehensive(
     api_key: str,
@@ -251,10 +592,10 @@ def analyze_plant_comprehensive(
     image_bytes_list: list[bytes],
     care_feedback: dict,
 ) -> tuple[dict, str]:
-    """傳送 1～3 張不同角度照片與環境回饋給 Gemini，產出三模組 JSON"""
+    """傳送 1～3 張不同角度照片、環境回饋與歷史糾錯經驗給 Gemini，產出三模組 JSON"""
     pil_images = [
-    prepare_image_for_ai(io.BytesIO(img_b), max_size=768)
-    for img_b in image_bytes_list
+        prepare_image_for_ai(io.BytesIO(img_b), max_size=1024)
+        for img_b in image_bytes_list
     ]
 
     recent_events = (
@@ -262,6 +603,7 @@ def analyze_plant_comprehensive(
         if care_feedback["recent_events"]
         else "無特別變化"
     )
+    feedback_context = build_feedback_context(max_items=8)
 
     photo_count = len(pil_images)
     angle_hint = (
@@ -270,17 +612,27 @@ def analyze_plant_comprehensive(
         else "請仔細觀察這張植物照片。"
     )
 
+    dl_hint_line = (
+        f"- 本機深度學習病葉模型初篩參考：{care_feedback['dl_hint']}\n"
+        if care_feedback.get("dl_hint")
+        else ""
+    )
+
     prompt = f"""
 你是一位專業的植物分類學家、園藝照護師與植物病理顧問。
 {angle_hint}
-請結合使用者提供的環境與日常照護回饋，以簡潔精準的繁體中文（每個文字欄位控制在 15～50 字內）回傳「嚴格符合以下結構的純 JSON 物件」，不要加上 Markdown 標記或任何額外說明文字。
+請結合使用者提供的環境與日常照護回饋，並參考過往歷史糾錯經驗，以簡潔精準的繁體中文（每個文字欄位控制在 15～50 字內）回傳「嚴格符合以下結構的純 JSON 物件」，不要加上 Markdown 標記或任何額外說明文字。
 
 【使用者環境與日常照護回饋】
 - 種植環境：{care_feedback['environment']}
 - 每日日照狀況：{care_feedback['sunlight']}
 - 平常澆水頻率：{care_feedback['watering']}
 - 近期環境變化或照護動作：{recent_events}
-- 使用者補充說明：{care_feedback['extra_note'] or '無'}
+- 本機機器學習環境風險預估：{care_feedback.get('ml_risk_summary', '未評估')}
+{dl_hint_line}- 使用者補充說明：{care_feedback['extra_note'] or '無'}
+
+【過往歷史回饋與糾錯經驗（請優先參考，避免重複誤判）】
+{feedback_context}
 
 【請嚴格依照此 JSON 欄位回傳】
 {{
@@ -435,7 +787,7 @@ def analyze_recovery_trend(
 
 
 # ==========================================
-# 4. Streamlit 網頁介面設定
+# 5. Streamlit 網頁介面設定
 # ==========================================
 st.set_page_config(page_title="AI 植物辨識、照護與健康診斷", page_icon="🌿", layout="wide")
 st.title("🌿 AI 植物辨識、日常照護與健康診斷系統")
@@ -450,8 +802,15 @@ if "last_feedback_note" not in st.session_state:
     st.session_state.last_feedback_note = ""
 if "analysis_id" not in st.session_state:
     st.session_state.analysis_id = ""
+if "feedback_saved_aid" not in st.session_state:
+    st.session_state.feedback_saved_aid = ""
 
-# --- 左側邊欄：Gemini 設定 ＋ 個人空間代號 ---
+# 載入本機機器學習與深度學習模型（免 API）
+risk_artifact = load_risk_model()
+leaf_cls_bundle = load_leaf_classifier()
+leaf_yolo_model = load_leaf_yolo()
+
+# --- 左側邊欄：Gemini 設定 ＋ 本機模型狀態 ＋ 個人空間代號 ＋ AI 經驗庫 ---
 with st.sidebar:
     st.header("⚙️ Gemini API 設定")
     api_key = st.text_input(
@@ -464,11 +823,19 @@ with st.sidebar:
         "選擇分析模式",
         options=list(GEMINI_MODEL_OPTIONS.keys()),
         index=0,
-        help="預設使用速度最快的輕量模型；若遇尖峰塞車會自動切換備援模型",
+        help="預設使用速度最快的輕量模型；若遇 503 尖峰塞車會自動等待重試並切換備援模型",
     )
     model_name = GEMINI_MODEL_OPTIONS[selected_model_label]
 
     st.caption("🔒 你的 API Key 僅暫存於本次瀏覽器連線，不會存檔也不會與他人共享。")
+    st.divider()
+
+    st.header("🧠 本機自訓模型狀態")
+    st.caption(
+        f"• 環境風險回歸：`✅ 已載入`\n"
+        f"• MobileNetV2 分類：{'`✅ 已載入`' if leaf_cls_bundle else '`⚪ 未啟用`'}\n"
+        f"• YOLOv8 病葉偵測：{'`✅ 已載入`' if leaf_yolo_model else '`⚪ 未啟用`'}"
+    )
     st.divider()
 
     st.header("👤 植物日記空間")
@@ -486,14 +853,31 @@ with st.sidebar:
         st.error(load_error)
         st.stop()
 
-    st.metric("目前空間已追蹤植物數", f"{len(diary_data)} 株")
+    feedback_records = load_feedback()
+
+    m_col1, m_col2 = st.columns(2)
+    with m_col1:
+        st.metric("已追蹤植物", f"{len(diary_data)} 株")
+    with m_col2:
+        st.metric("AI 優化經驗", f"{len(feedback_records)} 筆")
     st.caption(f"目前讀取檔案：`{os.path.basename(diary_file)}`")
+
+    if feedback_records:
+        with st.expander(f"🧠 檢視最近 AI 糾錯經驗（{len(feedback_records)} 筆）"):
+            for i, rec in enumerate(reversed(feedback_records[-5:]), 1):
+                st.caption(
+                    f"{i}. [{rec.get('date', '')}] {rec.get('ai_guess', '未知')} → "
+                    f"**{rec.get('rating', '')}**：{rec.get('correction', '')}"
+                )
+            if st.button("🗑️ 清空經驗庫", key="clear_feedback_btn"):
+                save_feedback([])
+                st.rerun()
 
 # --- 主畫面分頁 ---
 tab1, tab2 = st.tabs(["📸 植物全面分析（辨識・照護・健康）", "📔 每日植物日記與復原追蹤"])
 
 # ==========================================
-# 分頁 1：多角度拍照／上傳 + 環境回饋 + 三大模組結果
+# 分頁 1：多角度拍照／上傳 + 本機深度學習快篩 + 環境回饋 + 三大模組結果
 # ==========================================
 with tab1:
     st.subheader("步驟 1：拍攝或上傳植物照片（支援多角度綜合判讀）")
@@ -518,6 +902,7 @@ with tab1:
         if camera_file is not None:
             current_image_bytes_list = [camera_file.getvalue()]
 
+    dl_hints: list[str] = []
     if current_image_bytes_list:
         st.caption(f"已載入 {len(current_image_bytes_list)} 張照片準備進行綜合分析：")
         preview_cols = st.columns(min(len(current_image_bytes_list), 3))
@@ -525,32 +910,83 @@ with tab1:
             with col:
                 st.image(img_b, caption=f"角度照片 {idx}", use_container_width=True)
 
+        # --- 本機深度學習模型即時初篩（路線 B：MobileNetV2 ＋ 路線 C：YOLOv8，免 API） ---
+        if leaf_cls_bundle or leaf_yolo_model:
+            with st.container(border=True):
+                st.markdown("#### 🔬 本機深度學習病葉即時快篩（Kaggle 自訓模型・免 API）")
+                dl_col1, dl_col2 = st.columns(2)
+
+                with dl_col1:
+                    if leaf_cls_bundle:
+                        top_preds = predict_leaf_classifier(leaf_cls_bundle, current_image_bytes_list[0])
+                        best_name, best_conf = top_preds[0]
+                        dl_hints.append(f"MobileNetV2分類 Top-1：{best_name}（{best_conf}%）")
+                        st.metric("🍃 MobileNetV2 病葉分類（Top-1）", best_name, delta=f"信心值 {best_conf}%")
+                        st.caption(f"Kaggle 驗證集準確率：{leaf_cls_bundle['val_acc']}%｜候選排名：")
+                        for rank, (cname, cprob) in enumerate(top_preds, 1):
+                            st.progress(int(round(cprob)), text=f"#{rank} {cname}（{cprob}%）")
+                    else:
+                        st.info("未偵測到 `data/leaf_mobilenetv2.pth`（路線 B 模型）")
+
+                with dl_col2:
+                    if leaf_yolo_model:
+                        plotted_img, dets = predict_leaf_yolo(leaf_yolo_model, current_image_bytes_list[0])
+                        st.markdown("**🎯 YOLOv8 病葉定位框選結果**")
+                        st.image(plotted_img, use_container_width=True)
+                        if dets:
+                            det_text = "、".join(f"{lb} ({cf}%)" for lb, cf in dets[:5])
+                            dl_hints.append(f"YOLOv8偵測：{det_text}")
+                            st.caption(f"偵測目標：{det_text}")
+                        else:
+                            st.caption("未框選出明顯病葉目標（可嘗試靠近葉片單拍）")
+                    else:
+                        st.info("未偵測到 `data/leaf_yolo_best.pt`（路線 C 模型）")
+
     st.subheader("步驟 2：填寫環境與日常照護回饋（協助判斷生長現況與致病原因）")
     fb_c1, fb_c2, fb_c3 = st.columns(3)
     with fb_c1:
-        env_choice = st.selectbox(
-            "種植環境",
-            ["室外陽台／庭院", "室內窗邊（有散射光）", "室內無自然光（靠植物燈）", "溫室／網室", "其他"],
-        )
+        env_choice = st.selectbox("種植環境", ENV_OPTIONS)
     with fb_c2:
-        sunlight_choice = st.selectbox(
-            "每日日照狀況",
-            ["全日照（6小時以上直射）", "半日照（2～5小時）", "散射光／陰涼處", "光線偏弱"],
-        )
+        sunlight_choice = st.selectbox("每日日照狀況", SUNLIGHT_OPTIONS)
     with fb_c3:
-        watering_choice = st.selectbox(
-            "平常澆水頻率",
-            ["每天澆水", "每 2～3 天一次", "每週一次", "土乾才澆", "不固定／常忘記"],
-        )
+        watering_choice = st.selectbox("平常澆水頻率", WATERING_OPTIONS)
 
     recent_events = st.multiselect(
         "近期環境變化或照護紀錄（可複選）",
-        ["最近常下雨／濕度高", "最近有施肥", "剛換盆或換土", "剛移動擺放位置", "環境通風較差", "曾看到小蟲或白色粉狀物"],
+        RECENT_EVENT_OPTIONS,
     )
     extra_note = st.text_input(
         "其他補充說明（選填）",
         placeholder="例如：陽台種的小番茄，這兩天剛下過雨，葉背有白點...",
     )
+
+    # --- 免 API：本機 scikit-learn 環境染病風險即時評分 ---
+    risk_score, risk_level, risk_hint = predict_env_disease_risk(
+        risk_artifact, env_choice, sunlight_choice, watering_choice, recent_events
+    )
+    with st.container(border=True):
+        rk_c1, rk_c2 = st.columns([1, 3])
+        with rk_c1:
+            level_icon = "🔴" if risk_level == "高風險" else ("🟡" if risk_level == "中風險" else "🟢")
+            st.metric(
+                "🧪 本機 ML 環境染病風險（免 API）",
+                f"{risk_score} / 100",
+                delta=f"{level_icon} {risk_level}",
+                delta_color="inverse" if risk_level == "高風險" else "off",
+            )
+        with rk_c2:
+            st.progress(
+                int(round(risk_score)),
+                text=f"即時風險預測：{risk_score} 分（{risk_level}）— 更改上方環境選項會即時重算，不消耗 API 額度",
+            )
+            st.caption(f"💡 建議：{risk_hint}")
+            with st.expander("查看本機機器學習模型資訊（scikit-learn + joblib）"):
+                st.markdown(
+                    f"- **模型演算法**：`OneHotEncoder` ＋ `LinearRegression`（線性回歸）\n"
+                    f"- **資料集切分**：共 {risk_artifact.get('sample_count', 300)} 筆（訓練集 70%：{risk_artifact.get('train_size', 210)} 筆／測試集 30%：{risk_artifact.get('test_size', 90)} 筆）\n"
+                    f"- **測試集評估指標**：MSE = `{risk_artifact.get('mse', '-')}` ｜ R² = `{risk_artifact.get('r2', '-')}`\n"
+                    f"- **載入模型檔案**：`{RISK_MODEL_FILE}`"
+                )
 
     if current_image_bytes_list:
         btn_label = (
@@ -568,9 +1004,11 @@ with tab1:
                     "watering": watering_choice,
                     "recent_events": recent_events,
                     "extra_note": extra_note,
+                    "ml_risk_summary": f"{risk_score} 分（{risk_level}）",
+                    "dl_hint": "；".join(dl_hints),
                 }
                 with st.spinner(
-                    f"正在呼叫 Gemini（{model_name}）分析 {len(current_image_bytes_list)} 張照片..."
+                    f"正在呼叫 Gemini（{model_name}）分析 {len(current_image_bytes_list)} 張照片（若遇忙碌將自動等待重試與切換備援）..."
                 ):
                     try:
                         analysis, used_model = analyze_plant_comprehensive(
@@ -580,10 +1018,11 @@ with tab1:
                         st.session_state.last_model_used = used_model
                         st.session_state.last_image_bytes_list = current_image_bytes_list
                         st.session_state.last_feedback_note = (
-                            f"環境：{env_choice}｜日照：{sunlight_choice}｜澆水：{watering_choice}"
+                            f"環境：{env_choice}｜日照：{sunlight_choice}｜澆水：{watering_choice}｜ML風險：{risk_score}分（{risk_level}）"
                             + (f"｜補充：{extra_note}" if extra_note else "")
                         )
                         st.session_state.analysis_id = uuid.uuid4().hex[:6]
+                        st.session_state.feedback_saved_aid = ""
                     except json.JSONDecodeError:
                         st.error("AI 回傳的內容未完整符合 JSON 格式，建議重試一次或切換分析模式。")
                     except Exception as e:
@@ -604,6 +1043,7 @@ with tab1:
             care = as_dict(res.get("daily_care"))
             health = as_dict(res.get("health"))
             is_healthy = parse_bool(health.get("is_healthy"), default=False)
+            aid = st.session_state.analysis_id
 
             header_col1, header_col2 = st.columns([3, 1])
             with header_col1:
@@ -611,7 +1051,7 @@ with tab1:
                 if st.session_state.last_model_used:
                     photo_cnt = len(st.session_state.last_image_bytes_list)
                     st.caption(
-                        f"本次分析使用：`{st.session_state.last_model_used}` ｜ 綜合分析照片數：{photo_cnt} 張"
+                        f"本次分析使用：`{st.session_state.last_model_used}` ｜ 綜合分析照片數：{photo_cnt} 張 ｜ 已載入歷史優化經驗：{len(feedback_records)} 筆"
                     )
             with header_col2:
                 report_md = format_analysis_markdown(res)
@@ -736,11 +1176,43 @@ with tab1:
                         st.write("無特別處置")
                     st.caption(f"⏱️ 建議觀察週期：{health.get('follow_up_interval', '每 2～3 天記錄一次')}")
 
+            # --- AI 診斷回饋與自我優化經驗庫（Human-in-the-Loop） ---
+            st.divider()
+            st.subheader("🧠 優化 AI：這份分析準確嗎？（存入經驗庫，下次自動參考）")
+            if st.session_state.feedback_saved_aid == aid:
+                st.success("✅ 已寫入 `data/feedback.json` 經驗庫！下次執行 AI 分析時將會自動參考這筆紀錄。")
+
+            with st.form(f"feedback_form_{aid}"):
+                fb_rating = st.radio(
+                    "本次辨識與診斷滿意度",
+                    ["準確無誤", "部分偏差（需要微調）", "明顯誤判（需要糾正）"],
+                    horizontal=True,
+                )
+                fb_correction = st.text_input(
+                    "補充正確植物名、實際病害，或日後分析該注意的經驗",
+                    placeholder="例如：這其實是豬籠草不是瓶子草，葉緣焦枯是因為空氣太乾而非病菌。",
+                )
+                if st.form_submit_button("💾 儲存至 AI 優化經驗庫"):
+                    if not fb_correction.strip() and fb_rating != "準確無誤":
+                        st.warning("若有偏差或誤判，請簡短填寫正確資訊讓 AI 學習。")
+                    else:
+                        records = load_feedback()
+                        records.append(
+                            {
+                                "date": date.today().isoformat(),
+                                "ai_guess": f"{basic.get('common_name', '未知')} / {health.get('disease_name', '未知')}",
+                                "rating": fb_rating,
+                                "correction": fb_correction.strip() or "辨識結果正確，可維持此判斷標準",
+                            }
+                        )
+                        save_feedback(records)
+                        st.session_state.feedback_saved_aid = aid
+                        st.rerun()
+
             # --- 步驟 4：一鍵加入植物日記 ---
             st.divider()
             st.subheader("步驟 4：將這株植物加入每日日記追蹤")
             default_name = basic.get("common_name", "")
-            aid = st.session_state.analysis_id
 
             with st.form(f"add_from_diagnosis_{aid}"):
                 plant_name = st.text_input(
