@@ -48,6 +48,8 @@ ENV_OPTIONS = [
     "室內窗邊（有散射光）",
     "室內無自然光（靠植物燈）",
     "溫室／網室",
+    "戶外直射(遮蔽少或無遮蔽)",
+    "戶外散射(林下)",
     "其他",
 ]
 SUNLIGHT_OPTIONS = [
@@ -285,13 +287,15 @@ def parse_json_safely(raw_text: str | None) -> dict:
 # 2. 本機 scikit-learn 風險預測模型（免 API、.joblib）
 # ==========================================
 def build_default_risk_model() -> dict:
-    """若尚未執行 train_risk_model.py，自動建立 300 筆資料並訓練存成 .joblib"""
+    """若尚未執行 train_risk_model.py 或選項已更新，自動建立 300 筆資料並訓練存成 .joblib"""
     rng = random.Random(42)
     env_weights = {
         "室外陽台／庭院": 14,
         "室內窗邊（有散射光）": 8,
         "室內無自然光（靠植物燈）": 20,
         "溫室／網室": 16,
+        "戶外直射(遮蔽少或無遮蔽)": 15,
+        "戶外散射(林下)": 11,
         "其他": 12,
     }
     sun_weights = {
@@ -321,7 +325,7 @@ def build_default_risk_model() -> dict:
         saw_pests = 1 if rng.random() < 0.25 else 0
 
         score = (
-            env_weights[env]
+            env_weights.get(env, 12)
             + sun_weights[sun]
             + water_weights[water]
             + rain_humid * 14
@@ -373,6 +377,7 @@ def build_default_risk_model() -> dict:
     y_pred = pipeline.predict(X_test)
     artifact = {
         "model": pipeline,
+        "env_options": ENV_OPTIONS,
         "mse": round(float(mean_squared_error(y_test, y_pred)), 2),
         "r2": round(float(r2_score(y_test, y_pred)), 4),
         "sample_count": len(df),
@@ -385,11 +390,15 @@ def build_default_risk_model() -> dict:
 
 @st.cache_resource
 def load_risk_model() -> dict:
-    """載入 .joblib 模型檔；若檔案不存在或版本不相容則自動重新訓練建立"""
+    """載入 .joblib 模型檔；若檔案不存在、選項已更新或版本不相容則自動重新訓練建立"""
     if os.path.exists(RISK_MODEL_FILE):
         try:
             artifact = joblib.load(RISK_MODEL_FILE)
-            if isinstance(artifact, dict) and "model" in artifact:
+            if (
+                isinstance(artifact, dict)
+                and "model" in artifact
+                and artifact.get("env_options") == ENV_OPTIONS
+            ):
                 return artifact
         except Exception:
             pass
@@ -613,7 +622,7 @@ def analyze_plant_comprehensive(
     )
 
     dl_hint_line = (
-        f"- 本機深度學習病葉模型初篩參考：{care_feedback['dl_hint']}\n"
+        f"- 本機深度學習病葉模型初篩參考（僅供參考；若你判斷照片植物並非該模型訓練之作物，請直接忽略此項並以照片實際植物與病徵為準）：{care_feedback['dl_hint']}\n"
         if care_feedback.get("dl_hint")
         else ""
     )
@@ -790,7 +799,126 @@ def analyze_recovery_trend(
 # 5. Streamlit 網頁介面設定
 # ==========================================
 st.set_page_config(page_title="AI 植物辨識、照護與健康診斷", page_icon="🌿", layout="wide")
-st.title("🌿 AI 植物辨識、日常照護與健康診斷系統")
+# --- 森林系美編 CSS 與頂部橫幅 ---
+st.markdown(
+    """
+    <style>
+    /* 隱藏底部預設浮水印（保留頂部列，確保手機版左上角 >> 側邊欄按鈕可正常點開） */
+    footer {visibility: hidden;}
+
+    /* 主容器上方留白微調 */
+    .block-container {
+        padding-top: 2rem;
+        padding-bottom: 3rem;
+    }
+
+    /* 頂部漸層主視覺橫幅 */
+    .plant-hero {
+        background: linear-gradient(135deg, #1B5E20 0%, #2E7D32 55%, #558B2F 100%);
+        padding: 1.8rem 2rem;
+        border-radius: 18px;
+        color: #FFFFFF;
+        box-shadow: 0 8px 24px rgba(27, 94, 32, 0.16);
+        margin-bottom: 1.4rem;
+    }
+    .plant-hero h1 {
+        color: #FFFFFF !important;
+        font-size: 1.9rem !important;
+        font-weight: 700 !important;
+        margin: 0 0 0.45rem 0 !important;
+        letter-spacing: 0.5px;
+    }
+    .plant-hero p {
+        color: #E8F5E9 !important;
+        font-size: 0.98rem !important;
+        margin: 0 0 0.9rem 0 !important;
+    }
+    .hero-badges {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+    }
+    .hero-badge {
+        background: rgba(255, 255, 255, 0.18);
+        border: 1px solid rgba(255, 255, 255, 0.3);
+        color: #FFFFFF;
+        padding: 0.25rem 0.75rem;
+        border-radius: 999px;
+        font-size: 0.82rem;
+        font-weight: 500;
+    }
+
+    /* 卡片容器圓角與微陰影 */
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        background-color: #FFFFFF;
+        border-radius: 14px !important;
+        border: 1px solid #DCE8DF !important;
+        box-shadow: 0 2px 10px rgba(27, 59, 43, 0.05);
+        padding: 0.3rem;
+    }
+
+    /* 數據指標卡（st.metric）美化 */
+    [data-testid="stMetric"] {
+        background-color: #FFFFFF;
+        border: 1px solid #DCE8DF;
+        border-left: 5px solid #2E7D32;
+        border-radius: 12px;
+        padding: 0.85rem 1rem;
+        box-shadow: 0 2px 8px rgba(27, 59, 43, 0.04);
+    }
+
+    /* 主分頁與子分頁標籤美化 */
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 8px;
+        background-color: #EBF3ED;
+        padding: 6px;
+        border-radius: 12px;
+    }
+    .stTabs [data-baseweb="tab"] {
+        border-radius: 8px;
+        padding: 8px 16px;
+        font-weight: 600;
+        color: #2C4A3B;
+    }
+    .stTabs [aria-selected="true"] {
+        background-color: #FFFFFF !important;
+        color: #1B5E20 !important;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+    }
+
+    /* 主要操作按鈕圓角與懸停微浮起 */
+    .stButton > button[kind="primary"],
+    .stFormSubmitButton > button[kind="primary"] {
+        border-radius: 10px;
+        font-weight: 600;
+        box-shadow: 0 4px 12px rgba(46, 125, 50, 0.22);
+        transition: all 0.2s ease;
+    }
+    .stButton > button[kind="primary"]:hover,
+    .stFormSubmitButton > button[kind="primary"]:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 6px 16px rgba(46, 125, 50, 0.3);
+    }
+
+    /* 側邊欄右邊界柔和分隔 */
+    [data-testid="stSidebar"] {
+        border-right: 1px solid #DCE8DF;
+    }
+    </style>
+
+    <div class="plant-hero">
+        <h1>🌿 AI 植物辨識、日常照護與健康診斷系統</h1>
+        <p>結合本機環境風險預測、深度學習病葉快篩與雲端多模態 AI，打造你的專屬智慧植栽病歷</p>
+        <div class="hero-badges">
+            <span class="hero-badge">📸 多角度辨識</span>
+            <span class="hero-badge">📊 環境染病風險模型</span>
+            <span class="hero-badge">🔬 本機深度學習快篩</span>
+            <span class="hero-badge">📔 跨日復原追蹤日記</span>
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 if "last_analysis" not in st.session_state:
     st.session_state.last_analysis = None
@@ -831,9 +959,14 @@ with st.sidebar:
     st.divider()
 
     st.header("🧠 本機自訓模型狀態")
+    cls_status = (
+        f"`✅ 已載入（{len(leaf_cls_bundle['class_names'])} 類）`"
+        if leaf_cls_bundle
+        else "`⚪ 未啟用`"
+    )
     st.caption(
         f"• 環境風險回歸：`✅ 已載入`\n"
-        f"• MobileNetV2 分類：{'`✅ 已載入`' if leaf_cls_bundle else '`⚪ 未啟用`'}\n"
+        f"• MobileNetV2 分類：{cls_status}\n"
         f"• YOLOv8 病葉偵測：{'`✅ 已載入`' if leaf_yolo_model else '`⚪ 未啟用`'}"
     )
     st.divider()
@@ -914,33 +1047,41 @@ with tab1:
         if leaf_cls_bundle or leaf_yolo_model:
             with st.container(border=True):
                 st.markdown("#### 🔬 本機深度學習病葉即時快篩（Kaggle 自訓模型・免 API）")
-                dl_col1, dl_col2 = st.columns(2)
+                use_local_dl = st.checkbox(
+                    "啟用本機農作物病葉快篩（若拍攝觀葉植物、花卉或非訓練作物，可取消勾選避免誤判）",
+                    value=True,
+                )
+                if use_local_dl:
+                    dl_col1, dl_col2 = st.columns(2)
 
-                with dl_col1:
-                    if leaf_cls_bundle:
-                        top_preds = predict_leaf_classifier(leaf_cls_bundle, current_image_bytes_list[0])
-                        best_name, best_conf = top_preds[0]
-                        dl_hints.append(f"MobileNetV2分類 Top-1：{best_name}（{best_conf}%）")
-                        st.metric("🍃 MobileNetV2 病葉分類（Top-1）", best_name, delta=f"信心值 {best_conf}%")
-                        st.caption(f"Kaggle 驗證集準確率：{leaf_cls_bundle['val_acc']}%｜候選排名：")
-                        for rank, (cname, cprob) in enumerate(top_preds, 1):
-                            st.progress(int(round(cprob)), text=f"#{rank} {cname}（{cprob}%）")
-                    else:
-                        st.info("未偵測到 `data/leaf_mobilenetv2.pth`（路線 B 模型）")
-
-                with dl_col2:
-                    if leaf_yolo_model:
-                        plotted_img, dets = predict_leaf_yolo(leaf_yolo_model, current_image_bytes_list[0])
-                        st.markdown("**🎯 YOLOv8 病葉定位框選結果**")
-                        st.image(plotted_img, use_container_width=True)
-                        if dets:
-                            det_text = "、".join(f"{lb} ({cf}%)" for lb, cf in dets[:5])
-                            dl_hints.append(f"YOLOv8偵測：{det_text}")
-                            st.caption(f"偵測目標：{det_text}")
+                    with dl_col1:
+                        if leaf_cls_bundle:
+                            top_preds = predict_leaf_classifier(leaf_cls_bundle, current_image_bytes_list[0])
+                            best_name, best_conf = top_preds[0]
+                            dl_hints.append(f"MobileNetV2分類 Top-1：{best_name}（{best_conf}%）")
+                            st.metric("🍃 MobileNetV2 病葉分類（Top-1）", best_name, delta=f"信心值 {best_conf}%")
+                            st.caption(
+                                f"支援類別：{len(leaf_cls_bundle['class_names'])} 類｜"
+                                f"Kaggle 驗證集準確率：{leaf_cls_bundle['val_acc']}%｜候選排名："
+                            )
+                            for rank, (cname, cprob) in enumerate(top_preds, 1):
+                                st.progress(int(round(cprob)), text=f"#{rank} {cname}（{cprob}%）")
                         else:
-                            st.caption("未框選出明顯病葉目標（可嘗試靠近葉片單拍）")
-                    else:
-                        st.info("未偵測到 `data/leaf_yolo_best.pt`（路線 C 模型）")
+                            st.info("未偵測到 `data/leaf_mobilenetv2.pth`（路線 B 模型）")
+
+                    with dl_col2:
+                        if leaf_yolo_model:
+                            plotted_img, dets = predict_leaf_yolo(leaf_yolo_model, current_image_bytes_list[0])
+                            st.markdown("**🎯 YOLOv8 病葉定位框選結果**")
+                            st.image(plotted_img, use_container_width=True)
+                            if dets:
+                                det_text = "、".join(f"{lb} ({cf}%)" for lb, cf in dets[:5])
+                                dl_hints.append(f"YOLOv8偵測：{det_text}")
+                                st.caption(f"偵測目標：{det_text}")
+                            else:
+                                st.caption("未框選出明顯病葉目標（可嘗試靠近葉片單拍）")
+                        else:
+                            st.info("未偵測到 `data/leaf_yolo_best.pt`（路線 C 模型）")
 
     st.subheader("步驟 2：填寫環境與日常照護回饋（協助判斷生長現況與致病原因）")
     fb_c1, fb_c2, fb_c3 = st.columns(3)
